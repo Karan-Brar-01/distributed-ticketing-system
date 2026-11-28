@@ -1,309 +1,183 @@
-# Distributed Ticket Reservation System
+# Distributed Ticketing System
 
-[![CI](https://github.com/Karan-Brar-01/distributed-ticketing-system/actions/workflows/ci.yml/badge.svg)](https://github.com/Karan-Brar-01/distributed-ticketing-system/actions/workflows/ci.yml)
-[![Docker](https://img.shields.io/badge/Docker_Compose-10_Containers-blue?style=for-the-badge&logo=docker)](docker-compose.yml)
-[![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-336791?style=for-the-badge&logo=postgresql)](docker-compose.yml)
-[![Redis](https://img.shields.io/badge/Redis-7-red?style=for-the-badge&logo=redis)](docker-compose.yml)
-[![RabbitMQ](https://img.shields.io/badge/RabbitMQ-3-orange?style=for-the-badge&logo=rabbitmq)](docker-compose.yml)
+A solo engineering project exploring how to reserve scarce seats under concurrent requests. The application combines short-lived Redis holds with PostgreSQL confirmation transactions, then sends notification work to RabbitMQ.
 
-> 🐳 **LOCAL DOCKER DEPLOYMENT:**  
-> Run locally with `docker-compose up --build` across 10 Docker containers behind Nginx reverse proxy.  
-> * **Customer Booking Journey:** `http://localhost`  
-> * **Engineering System Lab:** `http://localhost/lab` *(50-concurrency seat races & Nginx load balancing)*  
-> * **Seeded Demo Accounts:** `user@demo.com` / `user123` | **Admin:** `admin@demo.com` / `admin123`
+The customer interface supports event browsing, seat selection, grouped reservations, and **simulated payment confirmation**. There is no real payment provider or theatre integration. The previous AWS EC2 deployment is intentionally stopped; use the local Docker setup below.
 
----
+## Start with the engineering evidence
 
-A containerized ticket-booking platform designed to prevent double booking under extreme concurrent seat reservations. It features two complementary interfaces: a full customer-facing booking journey and an engineering System Lab for observing distributed locks, cache telemetry, and replica load balancing underneath it.
-
-## Quick Links
-
-| Resource | Link |
-| :--- | :--- |
-| 🌐 **Web Application** | `http://localhost` *(run locally with Docker Compose)* |
-| 🔬 **System Engineering Lab** | `http://localhost/lab` |
-| 🧪 **Concurrency Integration Tests** | [`services/booking-service/tests/booking-concurrency.test.ts`](services/booking-service/tests/booking-concurrency.test.ts) |
-| 🐳 **Docker Compose Topology** | [`docker-compose.yml`](docker-compose.yml) |
-| 🔀 **Nginx Load Balancer Config** | [`nginx/nginx.conf`](nginx/nginx.conf) |
-
----
-
-## Demo modes
-
-### Product Mode
-
-Product Mode is the default customer experience at `http://localhost`:
-
-1. Browse the event catalog and open an event.
-2. Inspect the live seat map and select an available seat.
-3. Sign in with the seeded demo account if needed (`user@demo.com` / `user123`).
-4. Reserve the seat through `POST /api/bookings/reserve`.
-5. Confirm before the visible hold countdown expires through `POST /api/bookings/confirm`.
-6. See explicit confirmed, conflict, expired-hold, and already-booked states.
-
-Events are priced in Indian rupees. Each event uses one of two theatre layouts with labelled rows, visible staircase aisles, premium VIP rows at twice the standard price, and one closed row. The booking service obtains this seating configuration from the event service and enforces the closed row itself; hiding or altering frontend controls cannot make those seats reservable.
-
-The browser never invents a successful reservation. Seat availability comes from the booking service, a hold is shown only after the Redis-backed reserve endpoint succeeds, and success is shown only after the PostgreSQL-backed confirmation endpoint responds successfully.
-
-### System Lab Mode
-
-Open **System Lab** in the main navigation or visit [http://localhost/lab](http://localhost/lab). This preserves the original system-design controls in a dedicated engineering view:
-
-- Send 50 concurrent catalog requests and visualize Nginx replica distribution.
-- Probe Redis read-through cache headers, upstream identity, and response time.
-- Race 50 authenticated reservation requests for one seat and verify one winner with conflict responses for the rest.
-- Inspect recent API request latency, route, status, and serving replica.
-
-The project focuses on four engineering problems:
-
-- Temporary distributed seat holds with Redis
-- Transactional booking confirmation in PostgreSQL
-- Asynchronous notifications with RabbitMQ
-- Horizontal event-service scaling behind Nginx
+- [Booking request handlers](services/booking-service/src/routes/bookings.ts): reservation, confirmation, compensation, and repeated-confirmation behavior.
+- [Redis Lua operations](services/booking-service/src/db/redis.ts): all-or-nothing group acquisition and owner-checked release.
+- [Database invariant](services/booking-service/prisma/migrations/20260930000100_unique_confirmed_seat/migration.sql): at most one confirmed booking per event/seat.
+- [22 integration test cases](services/booking-service/tests/booking-concurrency.test.ts): contention, expiry, authorization, group atomicity, and confirmation retries.
+- [Existing CI run for `7e4291a`](https://github.com/Karan-Brar-01/distributed-ticketing-system/actions/runs/42647530980): booking concurrency job and five build jobs succeeded on November 9, 2026. This is historical CI evidence, not a new local benchmark.
 
 ## Architecture
 
-```text
-                         Nginx
-                           │
-          ┌────────────────┼─────────────────┐
-          │                │                 │
-       User API       Event API ×2      Booking API
-          │                │                 │
-      Users DB          Events DB        Bookings DB
-                           │                 │
-                         Redis ←──────── Seat holds
-                                             │
-                                             ▼
-                                         RabbitMQ
-                                             │
-                                             ▼
-                                     Notification Worker
+```mermaid
+flowchart LR
+    Browser[Customer UI and System Lab] --> Nginx[Nginx gateway]
+    Nginx --> Frontend[React and Vite frontend]
+    Nginx --> Users[User service]
+    Nginx --> Events[Event service: two replicas]
+    Nginx --> Bookings[Booking service]
+    Nginx --> NotifyHealth[Notification health endpoint]
+    Users --> UsersDB[(Users PostgreSQL)]
+    Events --> EventsDB[(Events PostgreSQL)]
+    Events --> Redis[(Redis: catalog cache and seat holds)]
+    Bookings --> Redis
+    Bookings --> BookingsDB[(Bookings PostgreSQL)]
+    Bookings -->|catalog validation: replica 1| Events
+    Bookings -->|booking.confirmed after commit| MQ[RabbitMQ]
+    MQ --> Worker[Notification worker]
+    Worker --> Tickets[Simulated ticket files and email logs]
+    NotifyHealth --- Worker
 ```
 
-Each API owns its PostgreSQL database. Nginx exposes one entry point and round-robins event requests across two service replicas. Redis is shared by the event cache and the booking service's expiring seat locks.
+The [Compose file](docker-compose.yml) currently defines **12 containers**: three PostgreSQL databases, Redis, RabbitMQ, one user service, two event replicas, one booking service, one notification service, a frontend, and Nginx. A historical deployment reported 10 containers; that count does not describe this checkout.
 
-The booking service reads an event's capacity, theatre layout, row restrictions, and INR pricing from the existing event service before exposing its seat map or accepting a reservation. Redis locking and PostgreSQL confirmation remain unchanged after this validation step.
+- **User service:** registration/login and JWT authentication, with its own user database.
+- **Event service:** catalog reads, administrator-only event creation, theatre seat metadata, and Redis caching.
+- **Booking service:** validates catalog/seat input, acquires holds, stores booking groups, and confirms them transactionally.
+- **Notification service:** consumes events and writes text stand-ins for PDF tickets plus simulated email logs. It does not deliver email or generate production PDF tickets.
+- **Nginx:** forwards API prefixes and serves the frontend through its upstream. Only the event API has two configured replicas; this is not a multi-host deployment.
 
-## The problem
+## Reservation and request lifecycle
 
-Two users can select the same seat at almost the same instant. A normal read-then-write flow allows both requests to observe that the seat is free and can create two successful bookings. This system closes that race at three layers:
-
-1. **Redis contention control:** one-seat holds use the same Lua path as grouped holds; the script checks every `seat:{event}:{seat}` key and creates all requested locks with one ownership token and TTL only when every key is free.
-2. **PostgreSQL transaction:** confirmation locks the relevant booking rows with `SELECT ... FOR UPDATE` before changing `held` to `confirmed`.
-3. **Database invariant:** a partial unique index permits historical held, expired, and cancelled rows, but guarantees at most one confirmed booking for an event seat.
-
-```sql
-CREATE UNIQUE INDEX unique_confirmed_seat
-ON bookings (event_id, seat_number)
-WHERE status = 'confirmed';
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant B as Booking service
+    participant E as Event service
+    participant R as Redis
+    participant P as PostgreSQL
+    participant Q as RabbitMQ
+    C->>B: POST /api/bookings/reserve
+    B->>E: Validate event, range, blocked rows, pricing
+    B->>P: Check already-confirmed seats
+    B->>R: Lua: acquire every seat with token and TTL
+    alt A seat is already held
+        B-->>C: 409; no new partial group
+    else All holds acquired
+        B->>P: Transaction: expire stale holds and insert group
+        alt Database transaction fails
+            B->>R: Release only keys owned by this token
+            B-->>C: Error
+        else Group persisted
+            B-->>C: 201: reservation, hold_token, TTL
+            C->>B: POST /api/bookings/confirm
+            B->>R: Verify ownership of every hold
+            B->>P: FOR UPDATE; validate and confirm entire group
+            B->>R: Owner-checked release after commit
+            B->>Q: Publish one event per confirmed seat
+            B-->>C: Simulated payment success
+        end
+    end
 ```
 
-Redis handles temporary contention, the transaction handles confirmation concurrency, and the database constraint is the final invariant.
+Public API routes used by the UI:
 
-## Booking flow
+- `POST /api/auth/register`, `POST /api/auth/login`: issue credentials for authenticated requests.
+- `GET /api/events`, `GET /api/events/:id`: cached catalog reads.
+- `POST /api/events`: create an event; administrator JWT required.
+- `GET /api/bookings/events/:eventId/seats`: current `available`, `held`, `booked`, or `blocked` state, with optional ownership information from a JWT.
+- `POST /api/bookings/reserve`: bearer JWT; body contains `event_id` and exactly one of `seat_number` or `seat_numbers`.
+- `POST /api/bookings/confirm`: bearer JWT; body contains `hold_token` and exactly one of `booking_id` or `reservation_id`.
+- `GET /api/bookings/mine`: authenticated user's booking history.
 
-```text
-User selects seat 42 (or seats 42, 43, and 44)
-        │
-        ▼
-POST /api/bookings/reserve
-        │
-        ├─ validate capacity, blocked rows, pricing, and confirmed seats
-        ├─ atomically acquire every Redis hold with one Lua script
-        └─ create every HELD booking row in one PostgreSQL transaction
-        │
-        ▼
-POST /api/bookings/confirm
-        │
-        ├─ validate user and ownership of every hold key
-        ├─ lock all matching rows in one PostgreSQL transaction
-        ├─ transition the complete group HELD → CONFIRMED
-        ├─ release only Redis locks still owned by the request token
-        └─ publish one booking.confirmed event per seat
-        │
-        ▼
-RabbitMQ → notification worker → simulated ticket and email
-```
-
-Confirmation is idempotent for the owner: a repeated request returns the existing confirmed booking without publishing a second event.
-
-## Atomic multi-seat API
-
-The reserve endpoint remains backwards compatible. Existing clients can continue sending `seat_number`; grouped reservations send `seat_numbers`:
+Example request shapes, using identifiers returned by the application:
 
 ```json
-{
-  "event_id": "event-id",
-  "seat_numbers": [42, 43, 44]
-}
+{"event_id":"<event-id>","seat_numbers":[1,2,3]}
 ```
-
-A successful grouped response contains one reservation ID, one private hold token shared by the group, the durable booking row for each seat, and backend-calculated seat metadata and pricing:
 
 ```json
-{
-  "reservation": {
-    "id": "reservation-uuid",
-    "event_id": "event-id",
-    "status": "held",
-    "booking_ids": ["booking-1", "booking-2", "booking-3"],
-    "seat_numbers": [42, 43, 44],
-    "seats": [
-      { "seat_number": 42, "seat_type": "standard", "price": 500, "currency": "INR" }
-    ],
-    "total_price": 1500,
-    "currency": "INR"
-  },
-  "hold_token": "private-ownership-token",
-  "hold_ttl_seconds": 600
-}
+{"reservation_id":"<reservation-id>","hold_token":"<returned-hold-token>"}
 ```
 
-Confirm the group together:
+The server owns seat prices, VIP row classification, and blocked-row rules. A reservation returns booking IDs, seat metadata, a common hold token, and a countdown. The default hold lasts **600 seconds**, configurable through `SEAT_HOLD_TTL_SECONDS`.
 
-```json
-{
-  "reservation_id": "reservation-uuid",
-  "hold_token": "private-ownership-token"
-}
+## How concurrency is controlled
+
+```mermaid
+flowchart TD
+    Input[Validated seat group] --> Check[Reject already-confirmed seats]
+    Check --> Lua{Lua: are all keys absent?}
+    Lua -->|No| Reject[409 conflict]
+    Lua -->|Yes| Holds[Set all keys with one ownership token and TTL]
+    Holds --> Rows[Create held rows in PostgreSQL transaction]
+    Rows --> Confirm[Confirm: verify JWT owner and every Redis token]
+    Confirm --> Lock[SELECT FOR UPDATE ordered by seat number]
+    Lock --> Update[Validate group and update all rows to confirmed]
+    Update --> Unique[Partial unique index on confirmed event and seat]
+    Unique --> Commit[Commit]
+    Commit --> Release[Release owned Redis holds]
+    Release --> Publish[Publish notification events]
 ```
 
-The legacy confirmation body, `{ "booking_id": "...", "hold_token": "..." }`, remains valid. If that booking belongs to a group, the complete group is confirmed. A repeated confirmation returns `already confirmed` and does not republish notifications.
+Redis acquisition checks every key and writes every hold in **one Lua evaluation**. If any key exists, the script writes nothing. Release compares the stored token before deleting; an old caller cannot delete a replacement owner's hold. The current design assumes one Redis instance; its multi-key layout is not prepared for Redis Cluster hash-slot constraints.
 
-### Why acquisition is all-or-nothing
+PostgreSQL stores a row per seat and groups rows with `reservation_id`. Confirmation locks relevant held/confirmed rows in seat order, rejects a competing confirmed booking, and updates the complete group in one transaction. The partial unique index is the final invariant even if an application-side check races. Historical expired/cancelled/held rows may coexist with a confirmed row.
 
-The Redis Lua script receives every seat key in `KEYS`. Redis executes the script atomically: it first checks the complete key set, returns failure without writing if any key exists, and only then writes every key with the same token and expiry. Concurrent groups that overlap on even one seat therefore cannot both succeed, and the losing group acquires none of its other seats.
+**Idempotency is scoped to a completed confirmation.** A subsequent request by the owner returns the already-confirmed reservation without publishing again. The integration suite covers sequential repeated single-seat and group confirmations. Simultaneous duplicate confirmation requests can still receive a conflict; there is no general idempotency-key service and no exactly-once message-delivery guarantee.
 
-After Redis succeeds, Prisma expires abandoned historical hold rows and inserts every new `held` row inside one PostgreSQL transaction. A failed insert rolls the entire database transaction back. The booking service then runs a multi-key compare-and-delete Lua script; it removes only keys whose value still equals this request's ownership token, so it cannot delete a lock acquired later by another request.
+## Messaging, cache, and load balancing
 
-Redis and PostgreSQL are still separate systems, so this is a compensated workflow rather than a distributed transaction. A process crash after Redis acquisition but before database commit/compensation can leave temporary locks until their TTL expires. PostgreSQL's partial unique index remains the durable final guard against more than one confirmed booking per event seat.
+The [publisher](services/booking-service/src/db/rabbitmq.ts) emits persistent messages to the durable topic exchange `booking_events`, routing key `booking.confirmed`. The [consumer](services/notification-service/src/consumer.ts) acknowledges successful processing and uses a retry queue with a default **5-second TTL**. Failed deliveries return through the exchange; `x-death` counts bound retries at **3**, after which the consumer publishes to a dead-letter queue. Queue/exchange names and retry settings are configurable.
 
-### Manual curl test
+These are ordinary AMQP channels, without publisher confirms. The database commit, Redis release, and publish are separate operations: a failure after commit can leave a confirmed booking without a notification. Retrying an already-confirmed booking does not repair that missing event. Consumer side effects are not fully deduplicated; dead-letter republishing also lacks publisher confirmation.
 
-Start the stack and get a JWT using the seeded demo account:
-
-```bash
-curl -s http://localhost/api/auth/login \
-  -H 'Content-Type: application/json' \
-  -d '{"email":"user@demo.com","password":"user123"}'
-```
-
-Copy the returned `token`, choose an event ID from `GET /api/events`, then reserve a group:
-
-```bash
-curl -i http://localhost/api/bookings/reserve \
-  -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer <jwt>' \
-  -d '{"event_id":"<event-id>","seat_numbers":[42,43,44]}'
-```
-
-Copy `reservation.id` and `hold_token` from the `201` response and confirm all seats together:
-
-```bash
-curl -i http://localhost/api/bookings/confirm \
-  -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer <jwt>' \
-  -d '{"reservation_id":"<reservation-id>","hold_token":"<hold-token>"}'
-```
-
-Send the same confirmation again to verify the idempotent `already confirmed` response. To observe contention, send two reserve requests concurrently with overlapping groups such as `[42,43,44]` and `[44,45,46]`; exactly one returns `201` and the other returns `409` without holding its non-overlapping seats.
-
-## Concurrency tests
-
-The booking integration suite uses real PostgreSQL and Redis. It covers:
-
-- Atomic three-seat reservation and backend-owned group pricing
-- Duplicate, blocked, out-of-range, already-confirmed, and already-held group rejection
-- No partial Redis locks or PostgreSQL rows after a failed group reservation
-- Overlapping concurrent groups with exactly one winner
-- Database rollback plus ownership-safe Redis compensation
-- Atomic group confirmation and repeated-confirmation idempotency
-- 20 users racing for one seat: one hold succeeds and 19 conflict
-- Backend rejection of every seat in the configured closed theatre row
-- Backend-provided row labels, VIP tiers, and INR prices
-- Concurrent reservations for different seats
-- The partial unique index under competing confirmations
-- Repeated confirmation by the same user
-- Expired holds and incorrect hold tokens
-- Cross-user confirmation attempts
-- Reservations of already-confirmed seats
-- Compare-and-delete Redis lock ownership
-
-## Asynchronous notifications
-
-`booking.confirmed` messages are published persistently to a durable topic exchange. The notification consumer acknowledges only after ticket and email simulation succeeds.
-
-Failed deliveries follow a bounded path:
-
-```text
-notifications queue → retry queue (5-second TTL) → notifications queue
-        │                                              │
-        └──────── after 3 failed retries ──────────────┘
-                              │
-                              ▼
-                       dead-letter queue
-```
-
-Retry delay, limit, exchange, and queue names are configurable through environment variables.
-
-## Tech stack
-
-| Layer | Technology |
-|---|---|
-| Edge | Nginx |
-| Frontend | React, TypeScript, Vite, Tailwind CSS |
-| APIs | Node.js, Express, TypeScript |
-| Persistence | PostgreSQL, Prisma |
-| Distributed locks/cache | Redis |
-| Messaging | RabbitMQ |
-| Runtime | Docker Compose |
-| CI | GitHub Actions |
+Event catalog reads use a **60-second Redis cache** and expose `X-Cache`. Event creation invalidates relevant cache entries. Nginx round-robins external event requests between two replicas and exposes routing/instance headers. Booking catalog validation targets `event-service-1` directly, so it does not benefit from the event upstream's balancing. Catalog `available_seats` is not transactionally decremented by booking confirmation; use the booking seat-map endpoint for live seat state.
 
 ## Run locally
 
-Requirements: Docker Desktop and Docker Compose.
+Prerequisites: Docker Engine/Desktop with Compose. Node.js 20+ is needed only for running service checks directly.
 
 ```bash
 cp .env.example .env
-docker compose up --build
+# Set local credentials and a JWT secret in .env; do not commit the file.
+docker compose up --build -d
+docker compose ps
 ```
 
-Open [http://localhost](http://localhost) for Product Mode or [http://localhost/lab](http://localhost/lab) for System Lab Mode. RabbitMQ management is available at [http://localhost:15672](http://localhost:15672).
+Open `http://localhost` for the customer flow and `http://localhost/lab` for cache, replica, and seat-contention experiments. SQL initialization lives in `init-sql`; the booking container applies Prisma migrations on startup. Register a local user through the UI. The seed SQL defines local demo accounts; do not reuse those credentials in a public deployment.
 
-This release replaces Prisma `db push` with versioned migrations. If you previously ran the old schema locally, recreate the disposable development volumes once:
+Configuration is documented by [.env.example](.env.example) and Compose. Key names include `JWT_SECRET`, `JWT_EXPIRES_IN`, `USERS_DB_NAME`, `USERS_DB_USER`, `USERS_DB_PASSWORD`, corresponding `EVENTS_DB_*` and `BOOKINGS_DB_*` settings, `REDIS_URL`, `SEAT_HOLD_TTL_SECONDS`, `RABBITMQ_URL`, `RABBITMQ_EXCHANGE`, `RABBITMQ_ROUTING_KEY`, `RABBITMQ_QUEUE`, and `RABBITMQ_RETRY_*` / `RABBITMQ_DEAD_LETTER_*` settings. The booking code consumes the seconds setting, not the legacy `SEAT_HOLD_TTL_MS` entry.
 
-```bash
-docker compose down -v
-docker compose up --build
-```
+Compose publishes local database, Redis, and RabbitMQ ports as well as HTTP port 80. This is a development topology, not a hardened public deployment recipe. Stop it with `docker compose down` when finished; named volumes retain data.
 
-## Run the booking tests
+## Tests and experiments
 
-Start only the required infrastructure:
+The Vitest/Supertest suite uses **real PostgreSQL and Redis**, with an injected catalog reader and mocked notification publisher. It is not an end-to-end RabbitMQ test. Before each test it deletes booking rows and flushes the selected Redis database: use disposable, dedicated test services only.
 
-```bash
-docker compose up -d bookings_db redis
-```
-
-Then run the migration and tests:
+After installing dependencies with `npm ci` in `services/booking-service`, configure `DATABASE_URL` and `TEST_DATABASE_URL` to the same disposable booking database, and `TEST_REDIS_URL` to a disposable Redis instance. Then run:
 
 ```bash
 cd services/booking-service
-npm ci
-DATABASE_URL=postgresql://ticketmaster:ticketmaster@127.0.0.1:5434/bookings_db npm run prisma:migrate:deploy
-TEST_DATABASE_URL=postgresql://ticketmaster:ticketmaster@127.0.0.1:5434/bookings_db \
-TEST_REDIS_URL=redis://127.0.0.1:6379 \
+npm run prisma:generate
+npm run prisma:migrate:deploy
 npm test
 ```
 
-GitHub Actions builds the frontend and all four services on every push and pull request, then runs the booking concurrency suite with PostgreSQL and Redis service containers.
+The [CI workflow](.github/workflows/ci.yml) provides a complete example with disposable service containers. Tests cover a **20-user race for one seat with exactly one successful hold**, concurrent different-seat requests, overlapping groups, database-failure compensation, expired/wrong tokens, ownership, repeated confirmation, and the unique confirmed-seat constraint. The browser System Lab is an interactive experiment; it is not a substitute for a recorded benchmark.
 
-## Limitations and production follow-ups
+On November 28, 2026, the existing successful CI run was verified. Local concurrency tests and k6 benchmarks were **not rerun**: Docker's daemon was unavailable and no k6 installation or tracked k6 workload was found.
 
-- Payment and email/PDF delivery are simulations.
-- Authentication uses a shared JWT secret rather than a dedicated identity platform.
-- The database commit and RabbitMQ publish are separate operations, leaving a dual-write failure window. A production version should use a **transactional outbox**, committing the booking and outbox event atomically before a worker publishes it.
-- Redis acquisition and the PostgreSQL transaction are coordinated with compensation, not a distributed commit. A process crash in that narrow window can leave temporary locks until their TTL expires; it cannot create duplicate confirmed seats because PostgreSQL retains the final uniqueness invariant.
-- Retry and dead-letter queues preserve failed notification events, but there is no operator replay UI.
-- The deployment is intentionally Docker Compose-based; Kubernetes, Kafka, service meshes, and event sourcing are outside this project's scope.
+## Historical performance: scope and missing evidence
+
+The project author supplied these historical EC2 measurements:
+
+- **803 requests/second**, **10.99 ms p95 latency**, **0% errors**, **100 concurrent users**.
+- k6 ran on the **same host** as the deployed application.
+- The deployment was reported as **10 Docker containers**.
+- A separate contention experiment reported one successful reservation from 20 users competing for one seat.
+
+The inspected tracked files and available repository history do not contain a k6 script or raw result artifact identifying the benchmark endpoint, read/write mix, duration, warm-up, EC2 instance type, CPU/RAM, dataset size, or benchmarked commit. Those details remain **unknown**. The 20-user assertion also exists in the integration tests, but that does not independently reproduce the throughput benchmark.
+
+These figures must not be presented as booking throughput, payment throughput, internet-facing latency, or independently reproduced results. Sharing the load-generator host with the application limits interpretation. The current 12-container topology must not be substituted for the historical configuration.
+
+## Limitations and next steps
+
+This is a single-host portfolio system with single instances of Redis, RabbitMQ, booking service, and each database. It has no demonstrated failover, distributed tracing, real payments, theatre inventory synchronization, or production-scale load evidence. Redis ownership checks and PostgreSQL transactions are separate; hold TTLs are not fencing tokens for database writes. Expired holds are reconciled when seats are reserved again, rather than by a global expiry worker.
+
+Future work includes a **transactional outbox**, publisher confirms, idempotent notification consumption, stronger failure/expiry tests, production access controls and TLS, and a checked-in k6 workload with raw results and hardware metadata. The outbox is **not implemented** and was not added in this documentation review.
